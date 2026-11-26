@@ -452,11 +452,12 @@ def pixels_to_preview(pixels: torch.Tensor) -> np.ndarray:
 
 
 def read_record_planes(depth_path: Path, semantic_path: Path, num_frames: int, height: int, width: int,
-                       fit: str = "resize", code_resize: str = "reject") -> tuple[np.ndarray, np.ndarray]:
+                       fit: str = "resize", code_resize: str = "reject",
+                       depth_profile: str = "record") -> tuple[np.ndarray, np.ndarray]:
     """``[T, H, W]`` metric depth and proxy class ids from a gta_record seg's videos, on the grid."""
     from gta_record import read_proxy_planes_from_videos
 
-    depth, semantic = read_proxy_planes_from_videos(depth_path, semantic_path, num_frames)
+    depth, semantic = read_proxy_planes_from_videos(depth_path, semantic_path, num_frames, depth_profile)
     what = f"The proxy videos in {depth_path.parent}"
     return (
         fit_frames(depth, height, width, fit, codes=True, what=what, code_resize=code_resize),
@@ -481,8 +482,18 @@ def read_entry_reference_clips(entry: dict[str, Any], root: Path, num_frames: in
                        "'proxy_semantic_video'")
     depth, semantic = read_record_planes(root / str(entry["proxy_depth_video"]),
                                          root / str(entry["proxy_semantic_video"]), num_frames, height, width, fit,
-                                         code_resize)
+                                         code_resize, entry_depth_profile(entry))
     return planes_to_reference_clips(depth, semantic, references)
+
+
+def entry_depth_profile(entry: dict[str, Any]) -> str:
+    """``proxy_depth_profile`` of a row: which producer's grey-depth convention its video uses."""
+    from gta_record import DEPTH_PROFILES
+
+    profile = str(entry.get("proxy_depth_profile") or "record")
+    if profile not in DEPTH_PROFILES:
+        raise KeyError(f"proxy_depth_profile must be one of {list(DEPTH_PROFILES)}, got {profile!r}")
+    return profile
 
 
 def read_proxy_reference_clips(directory: Path, num_frames: int, height: int, width: int, fit: str,
@@ -914,6 +925,8 @@ def reference_info(
                 "proxy_variants": list(variants),
                 "code_resize": str(getattr(args, "code_resize", "reject")),
             })
+            if modality != "style" and entry.get("proxy_depth_profile"):
+                info["proxy_depth_profile"] = entry_depth_profile(entry)
     elif not is_legacy(args):
         info["proxy_references"] = list(args.proxy_references)
     return info

@@ -48,7 +48,10 @@ PROXY_CLASSES = (
 # gta_record merges sky, buildings, road, ground and vegetation into one "static world" id; it is
 # not sky, so it keeps its depth and takes the otherwise unused void_unknown code.
 SOURCE_CLASS_TO_PROXY = {
+    # A corpus whose semantic.json already names the cwm12 classes (abot) maps each to itself.
+    **{name: name for name in PROXY_CLASSES},
     "static world": "void_unknown",
+    "unlabeled": "void_unknown",
     "sky": "sky",
     "player": "human",
     "ped": "animal",
@@ -67,14 +70,22 @@ UNMAPPED = 255
 
 @dataclass(frozen=True, slots=True)
 class DepthQuantization:
-    """How ``depth.mp4`` grey codes map to metres. Near is bright and grey 0 is invalid."""
+    """How ``depth.mp4`` grey codes map to metres. Grey 0 is invalid unless ``codes`` says otherwise."""
 
     near: float
     far: float
-    # 'record': codes 1..255 span [far, near], from track.json's formula.
-    # 'legacy': grey / 255 spans [far, near] (DATA_F.md).
+    # 'record': codes 1..255 span [far, near], from track.json's formula; near is bright.
+    # 'legacy': grey / 255 spans [far, near] (DATA_F.md); near is bright.
+    # 'abot': codes 0..254 span [near, far] -- near is *dark* -- and 255 is the sky sentinel.
     codes: str
     origin: str
+
+
+# The ABot producer's grey depth: log z rising away from the camera over 0.1-8000 m, sky at 255.
+# Its track.json carries no depth block, so the profile cannot be read off the clip and the
+# manifest has to name it; decoding it as 'record' would silently swap near for far.
+ABOT_DEPTH = DepthQuantization(0.1, 8000.0, "abot", "abot producer convention")
+DEPTH_PROFILES = ("record", "abot")
 
 
 def source_class_key(name: str) -> str:
@@ -123,9 +134,21 @@ def map_class_ids(ids: np.ndarray, lut: np.ndarray) -> np.ndarray:
     return mapped
 
 
-def read_depth_quantization(proxy_dir: Path, *, near: float = 0.1, far: float = 256.0) -> DepthQuantization:
-    """``track.json``'s depth quantization, else the DATA_F.md defaults."""
+def read_depth_quantization(proxy_dir: Path, *, near: float = 0.1, far: float = 256.0,
+                            profile: str = "record") -> DepthQuantization:
+    """``track.json``'s depth quantization, else the DATA_F.md defaults.
+
+    ``profile='abot'`` instead reads the clip as :data:`ABOT_DEPTH`, and refuses when the clip
+    declares a quantization of its own rather than letting the two disagree in silence.
+    """
+    if profile not in DEPTH_PROFILES:
+        raise ValueError(f"depth profile must be one of {list(DEPTH_PROFILES)}, got {profile!r}")
     path = proxy_dir / "track.json"
+    if profile == "abot":
+        declared = json.loads(path.read_text(encoding="utf-8")).get("depth") if path.is_file() else None
+        if declared:
+            raise ValueError(f"{path} declares its own depth quantization, so it is not an ABot depth video")
+        return ABOT_DEPTH
     if path.is_file():
         depth = json.loads(path.read_text(encoding="utf-8")).get("depth") or {}
         quantization = depth.get("quantization") or {}
@@ -142,10 +165,16 @@ def decode_depth_codes(grey: np.ndarray, quantization: DepthQuantization) -> np.
     """Grey codes -> metres, 0 where invalid.
 
     ``record`` inverts ``g = floor(1 + 254 * (1 - log(z/near) / log(far/near)) + 0.5)``, so 255 is
-    the near plane and 1 the far plane. ``legacy`` is DATA_F.md's ``g / 255`` ramp.
+    the near plane and 1 the far plane. ``legacy`` is DATA_F.md's ``g / 255`` ramp. ``abot`` runs
+    the other way -- ``g / 254`` rises from near to far -- and reserves 255 for sky, which leaves
+    the sky's depth invalid; its class code still tells the model what it is.
     """
     span = math.log(quantization.far) - math.log(quantization.near)
     codes = grey.astype(np.float64)
+    if quantization.codes == "abot":
+        fraction = np.clip(codes / 254.0, 0.0, 1.0)
+        metres = np.exp(math.log(quantization.near) + fraction * span)
+        return np.where(grey == 255, 0.0, metres).astype(np.float32)
     fraction = (codes - 1.0) / 254.0 if quantization.codes == "record" else codes / 255.0
     metres = np.exp(math.log(quantization.far) - np.clip(fraction, 0.0, 1.0) * span)
     return np.where(grey == 0, 0.0, metres).astype(np.float32)
@@ -199,13 +228,15 @@ def read_semantic_video(path: Path, num_frames: int, lut: np.ndarray) -> np.ndar
     return map_class_ids(frames[..., 2], lut)
 
 
-def read_proxy_planes_from_videos(depth_path: Path, semantic_path: Path, num_frames: int) -> tuple[np.ndarray, np.ndarray]:
+def read_proxy_planes_from_videos(depth_path: Path, semantic_path: Path, num_frames: int,
+                                  depth_profile: str = "record") -> tuple[np.ndarray, np.ndarray]:
     """Metric depth and proxy class indices of one record seg, each ``[T, H, W]``.
 
     ``semantic.json`` and ``track.json`` are read from the videos' directory.
     """
     lut = proxy_class_lut(read_semantic_map(semantic_path.parent))
-    depth = read_depth_video(depth_path, num_frames, read_depth_quantization(depth_path.parent))
+    depth = read_depth_video(depth_path, num_frames,
+                             read_depth_quantization(depth_path.parent, profile=depth_profile))
     semantic = read_semantic_video(semantic_path, num_frames, lut)
     if depth.shape != semantic.shape:
         raise ValueError(f"depth {depth.shape} and semantic {semantic.shape} differ for {depth_path.parent}")
